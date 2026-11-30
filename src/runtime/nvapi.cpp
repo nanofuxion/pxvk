@@ -1,5 +1,7 @@
 // pxvk-nvapi.dll: the minimal NVAPI that PhysX needs to select hardware PhysX.
 //
+// The 64-bit build stands in for nvapi64.dll.
+//
 // The PhysX runtime (PhysXDevice.dll, PhysXCore.dll) asks NVAPI for a
 // CUDA-capable GPU before it makes any CUDA call; without an NVIDIA driver
 // there is no nvapi.dll and PhysX silently falls back to CPU PhysX. This DLL
@@ -59,8 +61,9 @@ struct DisplayDriverVersion {
     char adapter[64];
 };
 
-static_assert(sizeof(ComputeTopologyV1) == 72, "NVAPI V1 topology ABI mismatch");
-static_assert(sizeof(ComputeTopologyV2) == 12, "NVAPI V2 topology ABI mismatch");
+// The version word holds the struct size, which includes pointers.
+static_assert(sizeof(ComputeTopologyV1) == (sizeof(void *) == 4 ? 72 : 136), "NVAPI V1 topology ABI mismatch");
+static_assert(sizeof(ComputeTopologyV2) == (sizeof(void *) == 4 ? 12 : 16), "NVAPI V2 topology ABI mismatch");
 static_assert(sizeof(DisplayDriverVersion) == 140, "NVAPI driver version ABI mismatch");
 
 constexpr std::uint32_t make_version(std::uint32_t size, std::uint32_t version)

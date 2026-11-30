@@ -747,6 +747,10 @@ private:
         if (base == "%nctaid") return component(SpvBuiltInNumWorkgroups);
         if (base == "%ntid") return workgroup_size_component(c);
         if (base == "%warpsize") return b_.u32(32);
+        // The linear thread index modulo 32, as CUDA assigns lanes.
+        if (base == "%laneid")
+            return b_.value(SpvOpBitwiseAnd, b_.t_u32(),
+                {b_.value(SpvOpLoad, b_.t_u32(), {builtin_scalar(SpvBuiltInLocalInvocationIndex)}), b_.u32(31)});
         if (base == "%clock") {
             // A free-running counter; PhysX 2.7.5 seeds a random number
             // generator with it, so native results vary anyway. Without
@@ -810,6 +814,7 @@ private:
             if (o.base != Operand::Base::symbol) throw Error("unexpected address operand", line);
             v = b_.value(SpvOpIAdd, b_.t_u32(),
                          {symbol_address(o.name, line), b_.u32(static_cast<std::uint32_t>(o.imm))});
+            if (want.bits == 64) v = b_.value(SpvOpUConvert, b_.t_u64(), {v});
             break;
         default:
             throw Error("unsupported operand kind", line);
@@ -1411,24 +1416,41 @@ private:
         return in.op == "st" && in.has("volatile") && access_space(in, in.operands[0]) == Space::shared;
     }
 
+    // tex.1d.v4.dtype.s32 {d0..d3}, [texref or u64 object, {coord}], and
+    // tex.3d.v4.f32.f32 {d0..d3}, [texref, {x, y, z, _}].
     void lower_texture(const Instruction &in)
     {
-        // tex.1d.v4.dtype.s32 {d0,d1,d2,d3}, [texref, {coord}]
-        if (!in.has("1d") || !in.has("v4") || in.operands.size() != 2)
+        if (!(in.has("1d") || in.has("3d")) || !in.has("v4") || in.operands.size() != 2)
             throw Error("unsupported texture instruction " + in.text(), in.line);
         const auto [dtype, ctype] = two_types(in);
-        if (ctype.kind != 's' || ctype.bits != 32 || dtype.bits != 32)
+        const bool volume = in.has("3d");
+        if (ctype.bits != 32 || dtype.bits != 32 || ctype.kind != (volume ? 'f' : 's') || (volume && dtype.kind != 'f'))
             throw Error("unsupported texture types " + in.text(), in.line);
         const Operand &src = in.operands[1];
-        if (src.elems.size() != 2 || src.elems[1].kind != Operand::Kind::vector || src.elems[1].elems.size() != 1)
+        if (src.elems.size() != 2 || src.elems[1].kind != Operand::Kind::vector ||
+            src.elems[1].elems.size() != (volume ? 4u : 1u))
             throw Error("unsupported texture operand", in.line);
-        const auto found = texture_index_.find(src.elems[0].name);
-        if (found == texture_index_.end()) throw Error("unknown texture " + src.elems[0].name, in.line);
-        const std::uint32_t entry = info_.texture_table_offset + found->second * kTextureEntryBytes;
         const std::uint32_t u32 = b_.t_u32();
-        const std::uint32_t base = launch_word(entry);
-        const std::uint32_t count = launch_word(entry + 4);
-        const std::uint32_t comps = launch_word(entry + 8);
+        std::uint32_t base = 0, count = 0, comps = 0, entry = 0;
+        if (src.elems[0].kind == Operand::Kind::reg) {
+            // A texture object (cuTexObjectCreate): low word = address, high
+            // word = element count, components - 1 in the top two bits.
+            if (volume) throw Error("3D texture objects are unsupported", in.line);
+            const std::uint32_t handle = read_reg(src.elems[0].name, Type{'u', 64}, in.line);
+            base = b_.value(SpvOpUConvert, u32, {handle});
+            const std::uint32_t high = b_.value(SpvOpUConvert, u32,
+                {b_.value(SpvOpShiftRightLogical, b_.t_u64(), {handle, b_.u32(32)})});
+            count = b_.value(SpvOpBitwiseAnd, u32, {high, b_.u32(0x3fffffffu)});
+            comps = b_.value(SpvOpIAdd, u32, {b_.value(SpvOpShiftRightLogical, u32, {high, b_.u32(30)}), b_.u32(1)});
+        } else {
+            const auto found = texture_index_.find(src.elems[0].name);
+            if (found == texture_index_.end()) throw Error("unknown texture " + src.elems[0].name, in.line);
+            entry = info_.texture_table_offset + found->second * kTextureEntryBytes;
+            if (volume) return lower_texture_3d(in, entry);
+            base = launch_word(entry);
+            count = launch_word(entry + 4);
+            comps = launch_word(entry + 8);
+        }
         const std::uint32_t coord = operand(src.elems[1].elems[0], Type{'s', 32}, in.line);
         // tex1Dfetch returns zero outside [0, count): an unsigned compare
         // rejects negative coordinates as well.
@@ -1451,6 +1473,75 @@ private:
         for (int c = 0; c < 4 && c < static_cast<int>(dst.elems.size()); ++c) {
             const std::uint32_t v = dtype.kind == 'f' ? b_.value(SpvOpBitcast, b_.t_f32(), {values[c]}) : values[c];
             write(dst.elems[c], v, dtype, in.line);
+        }
+    }
+
+    // CUDA's filtering on a linear copy of the array in the heap. The table
+    // entry is {address, width | height << 16, depth, flags}: bit 0 linear,
+    // bit 1 normalized coordinates, bit 2 border (else clamp) addressing,
+    // bits 8.. components.
+    void lower_texture_3d(const Instruction &in, std::uint32_t entry)
+    {
+        const std::uint32_t u32 = b_.t_u32(), f32 = b_.t_f32(), boolean = b_.t_bool();
+        auto op = [&](SpvOp code, std::uint32_t type, std::initializer_list<std::uint32_t> args) {
+            return b_.value(code, type, args);
+        };
+        const std::uint32_t base = launch_word(entry), extent = launch_word(entry + 4);
+        const std::uint32_t size[3] = {op(SpvOpBitwiseAnd, u32, {extent, b_.u32(0xffff)}),
+                                       op(SpvOpShiftRightLogical, u32, {extent, b_.u32(16)}), launch_word(entry + 8)};
+        const std::uint32_t flags = launch_word(entry + 12);
+        auto flag = [&](std::uint32_t bit) {
+            return op(SpvOpINotEqual, boolean, {op(SpvOpBitwiseAnd, u32, {flags, b_.u32(bit)}), b_.u32(0)});
+        };
+        const std::uint32_t linear = flag(1), normalized = flag(2), border = flag(4);
+        const std::uint32_t comps = op(SpvOpShiftRightLogical, u32, {flags, b_.u32(8)});
+        std::uint32_t index[3][2], inside[3][2], weight[3];
+        for (int axis = 0; axis < 3; ++axis) {
+            std::uint32_t x = operand(in.operands[1].elems[1].elems[axis], Type{'f', 32}, in.line);
+            const std::uint32_t n = op(SpvOpConvertUToF, f32, {size[axis]});
+            x = op(SpvOpSelect, f32, {normalized, op(SpvOpFMul, f32, {x, n}), x});
+            x = op(SpvOpSelect, f32, {linear, op(SpvOpFSub, f32, {x, b_.f32_bits(0x3f000000u)}), x});
+            // NaN and out-of-range coordinates stay within what int can hold.
+            x = b_.ext(f32, GLSLstd450FClamp, {x, b_.f32_bits(0xc9800000u), b_.f32_bits(0x49800000u)});
+            const std::uint32_t low = b_.ext(f32, GLSLstd450Floor, {x});
+            // The weight has 8 fractional bits, as in CUDA.
+            const std::uint32_t fraction = op(SpvOpFSub, f32, {x, low});
+            weight[axis] = op(SpvOpFMul, f32,
+                {b_.ext(f32, GLSLstd450RoundEven, {op(SpvOpFMul, f32, {fraction, b_.f32_bits(0x43800000u)})}),
+                 b_.f32_bits(0x3b800000u)});
+            std::uint32_t i = op(SpvOpConvertFToS, u32, {low});
+            for (int k = 0; k < 2; ++k) {
+                inside[axis][k] = op(SpvOpULessThan, boolean, {i, size[axis]});
+                index[axis][k] = b_.ext(u32, GLSLstd450SClamp,
+                    {i, b_.u32(0), op(SpvOpISub, u32, {size[axis], b_.u32(1)})});
+                i = op(SpvOpIAdd, u32, {i, b_.u32(1)});
+            }
+        }
+        const Operand &dst = in.operands[0];
+        for (int c = 0; c < 4 && c < static_cast<int>(dst.elems.size()); ++c) {
+            const std::uint32_t present = op(SpvOpULessThan, boolean, {b_.u32(c), comps});
+            std::uint32_t texel[8];
+            for (int corner = 0; corner < 8; ++corner) {
+                const int i = corner & 1, j = (corner >> 1) & 1, k = corner >> 2;
+                std::uint32_t at = op(SpvOpIAdd, u32, {op(SpvOpIMul, u32, {index[2][k], size[1]}), index[1][j]});
+                at = op(SpvOpIAdd, u32, {op(SpvOpIMul, u32, {at, size[0]}), index[0][i]});
+                at = op(SpvOpIMul, u32, {at, comps});
+                at = op(SpvOpIAdd, u32, {at, op(SpvOpSelect, u32, {present, b_.u32(c), b_.u32(0)})});
+                at = op(SpvOpIAdd, u32, {base, op(SpvOpShiftLeftLogical, u32, {at, b_.u32(2)})});
+                const std::uint32_t word = load_pointer(u32, heap_pointer(1, Address{at, 0}), false);
+                const std::uint32_t all = op(SpvOpLogicalAnd, boolean, {inside[0][i],
+                    op(SpvOpLogicalAnd, boolean, {inside[1][j], inside[2][k]})});
+                const std::uint32_t use = op(SpvOpLogicalAnd, boolean, {present,
+                    op(SpvOpLogicalOr, boolean, {all, op(SpvOpLogicalNot, boolean, {border})})});
+                texel[corner] = op(SpvOpSelect, f32, {use, op(SpvOpBitcast, f32, {word}), b_.f32_bits(0)});
+            }
+            auto lerp = [&](std::uint32_t a, std::uint32_t b, std::uint32_t t) {
+                return b_.ext(f32, GLSLstd450FMix, {a, b, t});
+            };
+            const std::uint32_t y0 = lerp(lerp(texel[0], texel[1], weight[0]), lerp(texel[2], texel[3], weight[0]), weight[1]);
+            const std::uint32_t y1 = lerp(lerp(texel[4], texel[5], weight[0]), lerp(texel[6], texel[7], weight[0]), weight[1]);
+            const std::uint32_t filtered = lerp(y0, y1, weight[2]);
+            write(dst.elems[c], op(SpvOpSelect, f32, {linear, filtered, texel[0]}), Type{'f', 32}, in.line);
         }
     }
 
@@ -1693,7 +1784,9 @@ private:
     void lower_vote(const Instruction &in)
     {
         const int line = in.line;
-        if (!in.has("ballot") || !in.has("b32") || in.has("sync") || in.operands.size() != 2)
+        const bool any = in.has("any"), all = in.has("all");
+        const bool predicate_vote = (any || all) && in.has("pred");
+        if (!(predicate_vote || (in.has("ballot") && in.has("b32"))) || in.has("sync") || in.operands.size() != 2)
             throw Error("unsupported " + in.text(), line);
         if (options_.emulate_warps) throw Error("vote needs subgroups of 32 lanes", line);
         if (!options_.subgroup_ballot) throw Error("vote needs subgroup ballots", line);
@@ -1701,12 +1794,17 @@ private:
         b_.capability(SpvCapabilityGroupNonUniform);
         b_.capability(SpvCapabilityGroupNonUniformBallot);
         const std::uint32_t u32 = b_.t_u32();
-        const std::uint32_t predicate = operand(in.operands[1], Type{'p', 1}, line);
+        std::uint32_t predicate = operand(in.operands[1], Type{'p', 1}, line);
+        // .all: no lane of the warp votes against.
+        if (all) predicate = b_.value(SpvOpLogicalNot, b_.t_bool(), {predicate});
         const std::uint32_t ballot =
             b_.value(SpvOpGroupNonUniformBallot, b_.t_vec(u32, 4), {b_.u32(SpvScopeSubgroup), predicate});
         const std::uint32_t invocation = b_.value(SpvOpLoad, u32, {builtin_scalar(SpvBuiltInSubgroupLocalInvocationId)});
         const std::uint32_t word = b_.value(SpvOpShiftRightLogical, u32, {invocation, b_.u32(5)});
-        write(in.operands[0], b_.value(SpvOpVectorExtractDynamic, u32, {ballot, word}), Type{'b', 32}, line);
+        const std::uint32_t mine = b_.value(SpvOpVectorExtractDynamic, u32, {ballot, word});
+        if (!predicate_vote) return write(in.operands[0], mine, Type{'b', 32}, line);
+        write(in.operands[0], b_.value(all ? SpvOpIEqual : SpvOpINotEqual, b_.t_bool(), {mine, b_.u32(0)}),
+              Type{'p', 1}, line);
     }
 
     // ---- instruction dispatch -------------------------------------------------
@@ -2626,6 +2724,36 @@ std::string mirrored(const std::string &cmp)
     return found == m.end() ? cmp : found->second;
 }
 
+// FleX clamps through double, max((double)x, 0.0): min and max return one of
+// their operands, so on widened floats and float constants f32 is exact.
+bool demote_f64_value(Instruction &in, bool &flush)
+{
+    const auto &m = in.mods;
+    if (in.op == "mov" && m == std::vector<std::string>{"f64"} && in.operands.size() == 2 &&
+        in.operands[1].kind == Operand::Kind::fimm && in.operands[1].fwidth == 64) {
+        double c;
+        std::memcpy(&c, &in.operands[1].fbits, 8);
+        if (static_cast<double>(static_cast<float>(c)) != c) return false;
+        in.operands[1] = f32_immediate(float_bits(static_cast<float>(c)));
+        in.mods = {"f32"};
+        return true;
+    }
+    if ((in.op == "min" || in.op == "max") && m == std::vector<std::string>{"f64"}) {
+        in.mods = flush ? std::vector<std::string>{"ftz", "f32"} : std::vector<std::string>{"f32"};
+        return true;
+    }
+    if (in.op == "cvt" && m.size() >= 2 && m.back() == "f64" && m[m.size() - 2] == "f32" &&
+        std::find(m.begin(), m.end(), "rn") != m.end() && in.operands.size() == 2) {
+        const bool ftz = std::find(m.begin(), m.end(), "ftz") != m.end();
+        in.op = ftz ? "max" : "mov"; // max(x, x) = x, flushed
+        if (ftz) in.operands.push_back(in.operands[1]);
+        in.mods = ftz ? std::vector<std::string>{"ftz", "f32"} : std::vector<std::string>{"f32"};
+        return true;
+    }
+    if (in.op == "cvt" && m == std::vector<std::string>{"ftz", "f64", "f32"}) flush = true;
+    return false;
+}
+
 // The function with its f64 comparisons rewritten as f32 ones, or nothing if
 // it has no .f64 registers or uses them some other way.
 std::optional<Function> demote_f64_comparisons(const Function &f)
@@ -2648,6 +2776,7 @@ std::optional<Function> demote_f64_comparisons(const Function &f)
         return false;
     };
     Function out = f;
+    bool flush = false;
     for (Statement &s : out.body) {
         if (s.is_label) continue;
         Instruction &in = s.inst;
@@ -2655,7 +2784,9 @@ std::optional<Function> demote_f64_comparisons(const Function &f)
         for (const Operand &o : in.operands) touches |= mentions(o);
         const bool f64_type = std::find(in.mods.begin(), in.mods.end(), "f64") != in.mods.end();
         if (!touches && !f64_type) continue;
-        if (in.op == "cvt" && in.mods == std::vector<std::string>{"f64", "f32"} && in.operands.size() == 2 &&
+        if (demote_f64_value(in, flush)) continue;
+        if (in.op == "cvt" && (in.mods == std::vector<std::string>{"f64", "f32"} ||
+                               in.mods == std::vector<std::string>{"ftz", "f64", "f32"}) && in.operands.size() == 2 &&
             is_wide(in.operands[0]) && in.operands[1].kind == Operand::Kind::reg && !wide.count(in.operands[1].name)) {
             in.op = "mov";
             in.mods = {"f32"};
@@ -2701,7 +2832,10 @@ std::optional<Function> demote_f64_comparisons(const Function &f)
 CompiledKernel compile_kernel(const Module &module, const std::string &entry,
                               const CompileOptions &options)
 {
-    if (module.address_size != 32) throw Error("only .address_size 32 is supported", 1);
+    // 64-bit PTX keeps the same memory model: a device pointer is still a
+    // 32-bit offset, held in a 64-bit register and truncated at each access.
+    if (module.address_size != 32 && module.address_size != 64)
+        throw Error("unsupported .address_size " + std::to_string(module.address_size), 1);
     const Function *function = module.find(entry);
     if (function == nullptr || !function->is_entry || !function->has_body)
         throw Error("no kernel entry named " + entry, 1);

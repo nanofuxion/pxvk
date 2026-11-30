@@ -1,4 +1,5 @@
-// pxvk nvcuda.dll: CUDA driver API for classic 32-bit GPU PhysX on Vulkan.
+// pxvk nvcuda.dll: CUDA driver API for classic GPU PhysX on Vulkan. 32-bit,
+// plus an experimental 64-bit build (docs/architecture.md).
 //
 // Architecture (see docs/architecture.md):
 //   * Modules arrive as classic fatbins (through CUDART's private export
@@ -28,9 +29,8 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <vector>
-
-static_assert(sizeof(void *) == 4, "pxvk runtime requires a 32-bit build");
 
 namespace {
 
@@ -105,17 +105,36 @@ private:
 // ---- runtime objects --------------------------------------------------------
 struct Module;
 
+// A CUDA array: its elements, tightly packed, in the heap. Only float32
+// arrays can be sampled.
+struct Array {
+    std::uint32_t address = 0;
+    std::size_t width = 0, height = 0, depth = 0; // height and depth may be 0
+    int format = 0;
+    unsigned channels = 1, flags = 0;
+};
+
 struct TexRef {
     Module *module = nullptr;
     std::string name;
     std::uint32_t address = 0, bytes = 0;
     int format = 0x20; // CU_AD_FORMAT_FLOAT
     int components = 1;
+    // Bound to a CUDA array (3D fetches).
+    Array *array = nullptr;
+    bool linear = false, normalized = false, border = false;
 };
 
 // A .surfref only needs a handle: APEX 1.3's IOFX looks up four after loading
 // its module but no kernel accesses a surface, and binding one
 // (cuSurfRefSetArray) is unsupported.
+// A registered OpenGL buffer. While mapped, CUDA sees a copy in the heap.
+struct GraphicsResource {
+    unsigned buffer = 0, flags = 0; // flags: 1 read-only, 2 write-discard
+    std::uint32_t address = 0;      // 0 while unmapped
+    std::size_t bytes = 0;
+};
+
 struct SurfRef {
     Module *module = nullptr;
     std::string name;
@@ -199,8 +218,11 @@ struct State {
     std::set<Module *> live_modules;
     std::set<Function *> functions;
     std::set<TexRef *> texrefs;
+    std::set<Array *> arrays;
+    std::set<GraphicsResource *> graphics;
     std::map<char *, HostRegion> host;
     std::set<Context *> contexts;
+    CUcontext primary = nullptr;
     std::set<Event *> events;
     std::set<Stream *> streams;
 
@@ -366,9 +388,11 @@ CUresult allocate(State &s, std::size_t requested, std::uint32_t alignment, std:
     return CUDA_SUCCESS;
 }
 
-bool release(State &s, std::uint32_t address)
+// Device addresses are heap offsets: a 64-bit one above 4 GiB is invalid.
+bool release(State &s, std::uint64_t address)
 {
-    const auto found = s.used.find(address);
+    if (address > 0xFFFFFFFFu) return false;
+    const auto found = s.used.find(static_cast<std::uint32_t>(address));
     if (found == s.used.end()) return false;
     const std::uint32_t start = found->first, size = found->second;
     s.used.erase(found);
@@ -377,12 +401,14 @@ bool release(State &s, std::uint32_t address)
 }
 
 // The allocation containing [address, address + bytes), if any.
-bool valid_range(const State &s, std::uint32_t address, std::size_t bytes)
+bool valid_range(const State &s, std::uint64_t address, std::size_t bytes)
 {
-    auto it = s.used.upper_bound(address);
+    if (address > 0xFFFFFFFFu) return false;
+    auto it = s.used.upper_bound(static_cast<std::uint32_t>(address));
     if (it == s.used.begin()) return false;
     --it;
-    return std::uint64_t(address) + bytes <= std::uint64_t(it->first) + it->second;
+    const std::uint64_t end = std::uint64_t(it->first) + it->second;
+    return address <= end && bytes <= end - address;
 }
 
 const HostRegion *pinned(const State &s, const void *pointer, std::size_t bytes)
@@ -406,7 +432,7 @@ CUresult load_ptx(State &s, const std::string &text, CUmodule *output)
         s.log.write("module parse failed: %s", e.what());
         return CUDA_ERROR_INVALID_IMAGE;
     }
-    if (module->ast.address_size != 32) {
+    if (module->ast.address_size != 32 && module->ast.address_size != 64) {
         s.log.write("module rejected: .address_size %d", module->ast.address_size);
         return CUDA_ERROR_INVALID_IMAGE;
     }
@@ -732,7 +758,7 @@ CUresult copy_htod(State &s, CUdeviceptr dst, const void *src, std::size_t bytes
 {
     if (bytes == 0) return CUDA_SUCCESS;
     if (src == nullptr || !valid_range(s, dst, bytes)) return CUDA_ERROR_INVALID_VALUE;
-    API_LOG("%s dst=%08x bytes=%u", async ? "htod_async" : "htod", dst, static_cast<unsigned>(bytes));
+    API_LOG("%s dst=%08x bytes=%u", async ? "htod_async" : "htod", static_cast<unsigned>(dst), static_cast<unsigned>(bytes));
     // The source is captured now even for async copies from pinned memory.
     // Real hardware starts such DMA almost immediately, and PhysX reuses its
     // pinned staging ring relying on that; deferring the read to the next
@@ -753,7 +779,7 @@ CUresult copy_dtoh(State &s, void *dst, CUdeviceptr src, std::size_t bytes, bool
 {
     if (bytes == 0) return CUDA_SUCCESS;
     if (dst == nullptr || !valid_range(s, src, bytes)) return CUDA_ERROR_INVALID_VALUE;
-    API_LOG("%s src=%08x bytes=%u", async ? "dtoh_async" : "dtoh", src, static_cast<unsigned>(bytes));
+    API_LOG("%s src=%08x bytes=%u", async ? "dtoh_async" : "dtoh", static_cast<unsigned>(src), static_cast<unsigned>(bytes));
     std::string error;
     const HostRegion *region = async ? pinned(s, dst, bytes) : nullptr;
     const bool ok = region
@@ -823,6 +849,7 @@ constexpr unsigned char kHeapGuid[16] = {0x19, 0x5b, 0xcb, 0xf4, 0xd6, 0x7d, 0x0
 
 CUresult PXVK_CUDAAPI dark_get_module(CUmodule *module, const PxvkFatbinWrapper *wrapper);
 CUresult PXVK_CUDAAPI dark_cudart_context(CUcontext *context, CUdevice device);
+CUresult PXVK_CUDAAPI dark_primary_context_flags(CUdevice device, unsigned int flags);
 void PXVK_CUDAAPI dark_unknown_buffer1(void **pointer, size_t *size);
 void PXVK_CUDAAPI dark_unknown_buffer2(void **pointer, size_t *size);
 CUresult PXVK_CUDAAPI dark_cls_put(CUcontext context, void *key, void *value, ContextDestructor destructor);
@@ -836,7 +863,9 @@ const void *const *cudart_table()
 {
     static void *table[13] = {reinterpret_cast<void *>(13 * sizeof(void *)),
                               reinterpret_cast<void *>(&dark_get_module),
-                              reinterpret_cast<void *>(&dark_cudart_context)};
+                              reinterpret_cast<void *>(&dark_cudart_context), nullptr,
+                             // 64-bit CUDART 5.5 sets the primary context's flags here.
+                             reinterpret_cast<void *>(&dark_primary_context_flags)};
     return table;
 }
 const void *const *tools_runtime_table()
@@ -1350,10 +1379,9 @@ PXVK_EXPORT CUresult PXVK_CUDAAPI cuMemFree(CUdeviceptr p) { return cuMemFree_v2
 PXVK_EXPORT CUresult PXVK_CUDAAPI cuMemGetAddressRange_v2(CUdeviceptr *base, size_t *bytes, CUdeviceptr pointer)
 {
     LOCK;
-    auto it = s.used.upper_bound(pointer);
-    if (it == s.used.begin()) return CUDA_ERROR_NOT_FOUND;
+    if (!valid_range(s, pointer, 1)) return CUDA_ERROR_NOT_FOUND;
+    auto it = s.used.upper_bound(static_cast<std::uint32_t>(pointer));
     --it;
-    if (pointer >= it->first + it->second) return CUDA_ERROR_NOT_FOUND;
     if (base) *base = it->first;
     if (bytes) *bytes = it->second;
     return CUDA_SUCCESS;
@@ -1422,7 +1450,7 @@ PXVK_EXPORT CUresult PXVK_CUDAAPI cuMemcpyDtoDAsync(CUdeviceptr d, CUdeviceptr s
 PXVK_EXPORT CUresult PXVK_CUDAAPI cuMemsetD8_v2(CUdeviceptr destination, unsigned char value, size_t bytes)
 {
     LOCK;
-    API_LOG("memset dst=%08x value=%u bytes=%u", destination, value, static_cast<unsigned>(bytes));
+    API_LOG("memset dst=%08x value=%u bytes=%u", static_cast<unsigned>(destination), value, static_cast<unsigned>(bytes));
     if (bytes == 0) return CUDA_SUCCESS;
     if (!valid_range(s, destination, bytes)) return CUDA_ERROR_INVALID_VALUE;
     std::string error;
@@ -1436,7 +1464,7 @@ PXVK_EXPORT CUresult PXVK_CUDAAPI cuMemsetD8Async(CUdeviceptr d, unsigned char v
 PXVK_EXPORT CUresult PXVK_CUDAAPI cuMemsetD32_v2(CUdeviceptr destination, unsigned int value, size_t count)
 {
     LOCK;
-    API_LOG("memset32 dst=%08x value=%08x count=%u", destination, value, static_cast<unsigned>(count));
+    API_LOG("memset32 dst=%08x value=%08x count=%u", static_cast<unsigned>(destination), value, static_cast<unsigned>(count));
     if (count == 0) return CUDA_SUCCESS;
     if ((destination & 3) != 0 || count > 0x3fffffffu || !valid_range(s, destination, count * 4))
         return CUDA_ERROR_INVALID_VALUE;
@@ -1453,11 +1481,12 @@ PXVK_EXPORT CUresult PXVK_CUDAAPI cuMemsetD32Async(CUdeviceptr d, unsigned int v
 PXVK_EXPORT CUresult PXVK_CUDAAPI cuTexRefSetAddress_v2(size_t *offset, CUtexref handle, CUdeviceptr pointer, size_t bytes)
 {
     LOCK;
-    API_LOG("texbind ref=%p ptr=%08x bytes=%u", static_cast<void *>(handle), pointer, static_cast<unsigned>(bytes));
+    API_LOG("texbind ref=%p ptr=%08x bytes=%u", static_cast<void *>(handle), static_cast<unsigned>(pointer), static_cast<unsigned>(bytes));
     TexRef *t = texref_of(s, handle);
     if (!t) return CUDA_ERROR_INVALID_HANDLE;
     if (bytes != 0 && !valid_range(s, pointer, bytes)) return CUDA_ERROR_INVALID_VALUE;
-    t->address = pointer;
+    t->address = static_cast<std::uint32_t>(pointer);
+    t->array = nullptr;
     t->bytes = static_cast<std::uint32_t>(bytes);
     // No hardware alignment requirement: fetches use the exact address.
     if (offset) *offset = 0;
@@ -1487,16 +1516,353 @@ PXVK_EXPORT CUresult PXVK_CUDAAPI cuTexRefSetFlags(CUtexref handle, unsigned int
     TexRef *t = texref_of(s, handle);
     if (!t) return CUDA_ERROR_INVALID_HANDLE;
     // tex1Dfetch on linear memory uses integer coordinates and returns raw
-    // elements; normalized coordinates/reads are not lowered.
-    if (flags & ~1u) s.log.write("texture %s: ignoring flags 0x%x", t->name.c_str(), flags);
+    // elements; normalized coordinates apply to arrays (CU_TRSF 0x02).
+    t->normalized = (flags & 2u) != 0;
+    if (flags & ~3u) s.log.write("texture %s: ignoring flags 0x%x", t->name.c_str(), flags);
     return CUDA_SUCCESS;
 }
-PXVK_EXPORT CUresult PXVK_CUDAAPI cuTexRefSetFilterMode(CUtexref, CUfilter_mode) { return CUDA_SUCCESS; }
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuTexRefSetFilterMode(CUtexref handle, CUfilter_mode mode)
+{
+    LOCK;
+    TexRef *t = texref_of(s, handle);
+    if (!t) return CUDA_ERROR_INVALID_HANDLE;
+    t->linear = mode == 1;
+    return CUDA_SUCCESS;
+}
 PXVK_EXPORT CUresult PXVK_CUDAAPI cuTexRefSetMipmapFilterMode(CUtexref, CUfilter_mode) { return CUDA_SUCCESS; }
 PXVK_EXPORT CUresult PXVK_CUDAAPI cuTexRefSetMipmapLevelBias(CUtexref, float) { return CUDA_SUCCESS; }
 PXVK_EXPORT CUresult PXVK_CUDAAPI cuTexRefSetMipmapLevelClamp(CUtexref, float, float) { return CUDA_SUCCESS; }
 PXVK_EXPORT CUresult PXVK_CUDAAPI cuTexRefSetMaxAnisotropy(CUtexref, unsigned int) { return CUDA_SUCCESS; }
-PXVK_EXPORT CUresult PXVK_CUDAAPI cuTexRefSetAddressMode(CUtexref, int, CUaddress_mode) { return CUDA_SUCCESS; }
+// One mode for all axes: border, anything else clamps. Wrap and mirror need
+// normalized coordinates and are not lowered.
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuTexRefSetAddressMode(CUtexref handle, int, CUaddress_mode mode)
+{
+    LOCK;
+    TexRef *t = texref_of(s, handle);
+    if (!t) return CUDA_ERROR_INVALID_HANDLE;
+    t->border = mode == 3;
+    return CUDA_SUCCESS;
+}
+
+// ============================================================================
+// Arrays, 3D copies and texture objects
+// ============================================================================
+
+namespace {
+
+std::size_t element_bytes(int format, unsigned channels)
+{
+    const std::size_t size = format == 0x01 || format == 0x08 ? 1 : format == 0x02 || format == 0x09 || format == 0x10 ? 2 : 4;
+    return size * channels;
+}
+
+Array *array_of(State &s, CUarray handle)
+{
+    Array *a = reinterpret_cast<Array *>(handle);
+    return s.arrays.count(a) ? a : nullptr;
+}
+
+std::size_t row_bytes(const Array &a) { return a.width * element_bytes(a.format, a.channels); }
+
+} // namespace
+
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuArray3DCreate_v2(CUarray *output, const PxvkArrayDescriptor *d)
+{
+    if (!output || !d || d->width == 0 || d->width > 65535 || d->height > 65535 || d->depth > 65535 ||
+        d->channels < 1 || d->channels > 4)
+        return CUDA_ERROR_INVALID_VALUE;
+    LOCK;
+    REQUIRE;
+    auto a = std::make_unique<Array>();
+    a->width = d->width;
+    a->height = d->height;
+    a->depth = d->depth;
+    a->format = d->format;
+    a->channels = d->channels;
+    a->flags = d->flags;
+    const std::uint64_t bytes = std::uint64_t(row_bytes(*a)) * std::max<std::size_t>(1, a->height) *
+                                std::max<std::size_t>(1, a->depth);
+    if (bytes > s.heap_limit) return CUDA_ERROR_OUT_OF_MEMORY;
+    const CUresult r = allocate(s, static_cast<std::size_t>(bytes), 512, a->address);
+    if (r != CUDA_SUCCESS) return r;
+    std::string error;
+    if (!s.device.fill(a->address, 0, static_cast<std::size_t>(bytes), error)) {
+        release(s, a->address);
+        return failure(s, "array clear", error);
+    }
+    s.log.write("array create %ux%ux%u format=0x%x channels=%u", static_cast<unsigned>(a->width),
+                static_cast<unsigned>(a->height), static_cast<unsigned>(a->depth), a->format, a->channels);
+    s.arrays.insert(a.get());
+    *output = reinterpret_cast<CUarray>(a.release());
+    return CUDA_SUCCESS;
+}
+
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuArrayDestroy(CUarray handle)
+{
+    LOCK;
+    Array *a = array_of(s, handle);
+    if (!a) return CUDA_ERROR_INVALID_HANDLE;
+    for (TexRef *t : s.texrefs)
+        if (t->array == a) t->array = nullptr;
+    release(s, a->address);
+    s.arrays.erase(a);
+    delete a;
+    return CUDA_SUCCESS;
+}
+
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuArray3DGetDescriptor_v2(PxvkArrayDescriptor *d, CUarray handle)
+{
+    if (!d) return CUDA_ERROR_INVALID_VALUE;
+    LOCK;
+    const Array *a = array_of(s, handle);
+    if (!a) return CUDA_ERROR_INVALID_HANDLE;
+    *d = {a->width, a->height, a->depth, a->format, a->channels, a->flags};
+    return CUDA_SUCCESS;
+}
+
+// Row by row; either side may be host memory, device memory or an array.
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuMemcpy3D_v2(const PxvkMemcpy3D *c)
+{
+    if (!c) return CUDA_ERROR_INVALID_VALUE;
+    LOCK;
+    REQUIRE;
+    struct Side {
+        char *host = nullptr;
+        std::uint64_t device = 0;
+        std::uint64_t pitch = 0, slice = 0; // bytes
+    };
+    const auto resolve = [&](const PxvkMemcpy3DSide &in, Side &out) {
+        std::uint64_t pitch = in.pitch ? in.pitch : c->width_bytes;
+        std::uint64_t height = in.height ? in.height : c->height;
+        if (in.memory_type == 1) out.host = static_cast<char *>(const_cast<void *>(in.host));
+        else if (in.memory_type == 2) out.device = in.device;
+        else if (in.memory_type == 3) {
+            const Array *a = array_of(s, in.array);
+            if (!a) return false;
+            pitch = row_bytes(*a);
+            height = std::max<std::size_t>(1, a->height);
+            if (in.x_bytes > pitch || c->width_bytes > pitch - in.x_bytes || in.y > height || c->height > height - in.y ||
+                in.z + c->depth > std::max<std::size_t>(1, a->depth))
+                return false;
+            out.device = a->address;
+        } else return false;
+        out.pitch = pitch;
+        out.slice = pitch * height;
+        const std::uint64_t start = in.z * out.slice + in.y * out.pitch + in.x_bytes;
+        if (out.host) out.host += start;
+        else out.device += start;
+        return in.memory_type != 1 || in.host != nullptr;
+    };
+    Side src, dst;
+    if (!resolve(c->src, src) || !resolve(c->dst, dst)) return CUDA_ERROR_INVALID_VALUE;
+    for (std::size_t z = 0; z < c->depth; ++z) {
+        for (std::size_t y = 0; y < c->height; ++y) {
+            const std::uint64_t from = z * src.slice + y * src.pitch, to = z * dst.slice + y * dst.pitch;
+            CUresult r = CUDA_SUCCESS;
+            if (src.host && dst.host) std::memcpy(dst.host + to, src.host + from, c->width_bytes);
+            else if (src.host) r = copy_htod(s, static_cast<CUdeviceptr>(dst.device + to), src.host + from, c->width_bytes, false);
+            else if (dst.host) r = copy_dtoh(s, dst.host + to, static_cast<CUdeviceptr>(src.device + from), c->width_bytes, false);
+            else r = copy_dtod(s, static_cast<CUdeviceptr>(dst.device + to), static_cast<CUdeviceptr>(src.device + from), c->width_bytes);
+            if (r != CUDA_SUCCESS) return r;
+        }
+    }
+    return CUDA_SUCCESS;
+}
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuMemcpy3DAsync_v2(const PxvkMemcpy3D *c, CUstream) { return cuMemcpy3D_v2(c); }
+
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuTexRefSetArray(CUtexref handle, CUarray array, unsigned int)
+{
+    LOCK;
+    TexRef *t = texref_of(s, handle);
+    Array *a = array_of(s, array);
+    if (!t || !a) return CUDA_ERROR_INVALID_HANDLE;
+    if (a->format != 0x20) {
+        s.log.write("texture %s: unsupported array format 0x%x", t->name.c_str(), a->format);
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    t->array = a;
+    return CUDA_SUCCESS;
+}
+
+// A texture object over linear memory. The handle carries everything a
+// tex1Dfetch needs (see lower_texture), so nothing is tracked here.
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuTexObjectCreate(unsigned long long *output, const PxvkResourceDesc *resource,
+                                                    const void *, const void *)
+{
+    if (!output || !resource) return CUDA_ERROR_INVALID_VALUE;
+    LOCK;
+    REQUIRE;
+    const auto &r = resource->linear;
+    if (resource->type != 2 || (r.format != 0x03 && r.format != 0x0a && r.format != 0x20) || r.channels < 1 ||
+        r.channels > 4) {
+        s.log.write("texture object: unsupported resource type=%d format=0x%x", resource->type, r.format);
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    if (!valid_range(s, r.device, r.bytes)) return CUDA_ERROR_INVALID_VALUE;
+    const std::uint64_t count = std::min<std::uint64_t>(r.bytes / (4u * r.channels), 0x3fffffffu);
+    *output = static_cast<std::uint64_t>(r.device) | (count << 32) | (std::uint64_t(r.channels - 1) << 62);
+    return CUDA_SUCCESS;
+}
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuTexObjectDestroy(unsigned long long) { return CUDA_SUCCESS; }
+
+// ============================================================================
+// OpenGL interop, by host round trip: map copies the GL buffer into the heap,
+// unmap copies it back. The caller has the GL context current.
+// ============================================================================
+
+namespace {
+
+constexpr unsigned kGlArrayBuffer = 0x8892, kGlArrayBufferBinding = 0x8894, kGlBufferSize = 0x8764;
+
+struct GlFunctions {
+    void(APIENTRY *get_integer)(unsigned, int *) = nullptr;
+    void(APIENTRY *bind_buffer)(unsigned, unsigned) = nullptr;
+    void(APIENTRY *get_parameter)(unsigned, unsigned, int *) = nullptr;
+    void(APIENTRY *get_data)(unsigned, std::ptrdiff_t, std::ptrdiff_t, void *) = nullptr;
+    void(APIENTRY *set_data)(unsigned, std::ptrdiff_t, std::ptrdiff_t, const void *) = nullptr;
+};
+
+const GlFunctions *gl_functions()
+{
+    static GlFunctions gl;
+    if (!gl.set_data) {
+        const HMODULE library = GetModuleHandleW(L"opengl32.dll"); // loaded by the application
+        if (!library) return nullptr;
+        const auto proc = reinterpret_cast<PROC(WINAPI *)(LPCSTR)>(
+            reinterpret_cast<void *>(GetProcAddress(library, "wglGetProcAddress")));
+        if (!proc) return nullptr;
+        const auto load = [&](auto &function, void *address) {
+            function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(address);
+        };
+        const auto extension = [&](const char *name) { return reinterpret_cast<void *>(proc(name)); };
+        load(gl.get_integer, reinterpret_cast<void *>(GetProcAddress(library, "glGetIntegerv")));
+        load(gl.bind_buffer, extension("glBindBuffer"));
+        load(gl.get_parameter, extension("glGetBufferParameteriv"));
+        load(gl.get_data, extension("glGetBufferSubData"));
+        load(gl.set_data, extension("glBufferSubData"));
+    }
+    return gl.get_integer && gl.bind_buffer && gl.get_parameter && gl.get_data && gl.set_data ? &gl : nullptr;
+}
+
+CUresult map_resource(State &s, GraphicsResource &r)
+{
+    if (r.address) return CUDA_ERROR_INVALID_VALUE;
+    const GlFunctions *gl = gl_functions();
+    if (!gl) return CUDA_ERROR_NOT_SUPPORTED;
+    int previous = 0, size = 0;
+    gl->get_integer(kGlArrayBufferBinding, &previous);
+    gl->bind_buffer(kGlArrayBuffer, r.buffer);
+    gl->get_parameter(kGlArrayBuffer, kGlBufferSize, &size);
+    CUresult result = size > 0 ? allocate(s, static_cast<std::size_t>(size), 4096u, r.address) : CUDA_ERROR_INVALID_VALUE;
+    if (result == CUDA_SUCCESS) {
+        r.bytes = static_cast<std::size_t>(size);
+        std::vector<std::uint8_t> data(r.bytes, 0);
+        if (!(r.flags & 2u)) gl->get_data(kGlArrayBuffer, 0, size, data.data());
+        std::string error;
+        if (!s.device.upload(r.address, data.data(), data.size(), error)) result = failure(s, "map", error);
+    }
+    gl->bind_buffer(kGlArrayBuffer, static_cast<unsigned>(previous));
+    return result;
+}
+
+CUresult unmap_resource(State &s, GraphicsResource &r)
+{
+    if (!r.address) return CUDA_ERROR_INVALID_VALUE;
+    const GlFunctions *gl = gl_functions();
+    if (!gl) return CUDA_ERROR_NOT_SUPPORTED;
+    CUresult result = CUDA_SUCCESS;
+    if (!(r.flags & 1u)) {
+        std::vector<std::uint8_t> data(r.bytes);
+        std::string error;
+        if (!s.device.download(data.data(), r.address, data.size(), error)) {
+            result = failure(s, "unmap", error);
+        } else {
+            int previous = 0;
+            gl->get_integer(kGlArrayBufferBinding, &previous);
+            gl->bind_buffer(kGlArrayBuffer, r.buffer);
+            gl->set_data(kGlArrayBuffer, 0, static_cast<std::ptrdiff_t>(r.bytes), data.data());
+            gl->bind_buffer(kGlArrayBuffer, static_cast<unsigned>(previous));
+        }
+    }
+    release(s, r.address);
+    r.address = 0;
+    return result;
+}
+
+GraphicsResource *resource_of(State &s, void *handle)
+{
+    GraphicsResource *r = static_cast<GraphicsResource *>(handle);
+    return s.graphics.count(r) ? r : nullptr;
+}
+
+} // namespace
+
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuGraphicsGLRegisterBuffer(void **output, unsigned int buffer, unsigned int flags)
+{
+    if (!output || !buffer) return CUDA_ERROR_INVALID_VALUE;
+    LOCK;
+    REQUIRE;
+    auto *r = new GraphicsResource;
+    r->buffer = buffer;
+    r->flags = flags;
+    s.graphics.insert(r);
+    *output = r;
+    return CUDA_SUCCESS;
+}
+
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuGraphicsUnregisterResource(void *handle)
+{
+    LOCK;
+    GraphicsResource *r = resource_of(s, handle);
+    if (!r) return CUDA_ERROR_INVALID_HANDLE;
+    if (r->address) release(s, r->address);
+    s.graphics.erase(r);
+    delete r;
+    return CUDA_SUCCESS;
+}
+
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuGraphicsResourceSetMapFlags(void *handle, unsigned int flags)
+{
+    LOCK;
+    GraphicsResource *r = resource_of(s, handle);
+    if (!r) return CUDA_ERROR_INVALID_HANDLE;
+    r->flags = flags;
+    return CUDA_SUCCESS;
+}
+
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuGraphicsMapResources(unsigned int count, void **handles, CUstream)
+{
+    LOCK;
+    REQUIRE;
+    for (unsigned int i = 0; handles && i < count; ++i) {
+        GraphicsResource *r = resource_of(s, handles[i]);
+        const CUresult result = r ? map_resource(s, *r) : CUDA_ERROR_INVALID_HANDLE;
+        if (result != CUDA_SUCCESS) return result;
+    }
+    return handles ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuGraphicsUnmapResources(unsigned int count, void **handles, CUstream)
+{
+    LOCK;
+    REQUIRE;
+    for (unsigned int i = 0; handles && i < count; ++i) {
+        GraphicsResource *r = resource_of(s, handles[i]);
+        const CUresult result = r ? unmap_resource(s, *r) : CUDA_ERROR_INVALID_HANDLE;
+        if (result != CUDA_SUCCESS) return result;
+    }
+    return handles ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+
+PXVK_EXPORT CUresult PXVK_CUDAAPI cuGraphicsResourceGetMappedPointer_v2(CUdeviceptr *pointer, size_t *bytes, void *handle)
+{
+    LOCK;
+    const GraphicsResource *r = resource_of(s, handle);
+    if (!r || !r->address) return CUDA_ERROR_INVALID_HANDLE;
+    if (pointer) *pointer = r->address;
+    if (bytes) *bytes = r->bytes;
+    return CUDA_SUCCESS;
+}
 
 // ============================================================================
 // Functions and launches
@@ -1530,7 +1896,14 @@ PXVK_EXPORT CUresult PXVK_CUDAAPI cuFuncGetAttribute(int *output, CUfunction_att
     }
     case 3: *output = static_cast<int>(info.local_bytes); break;
     case 4: *output = 32; break;  // registers (not modelled)
-    case 5: *output = 52; break;  // PTX virtual architecture
+    case 5: { // PTX virtual architecture: the module's .target, as natively
+        // CUB (FleX's radix sort) picks its launch sizes by this, and they
+        // must match the kernels it compiled for that architecture.
+        const std::string &target = f->module->ast.target;
+        const int version = target.compare(0, 3, "sm_") == 0 ? std::atoi(target.c_str() + 3) : 0;
+        *output = version ? version : 52;
+        break;
+    }
     case 6: *output = 52; break;  // binary architecture
     default: *output = 0; break;
     }
@@ -1581,7 +1954,15 @@ PXVK_EXPORT CUresult PXVK_CUDAAPI cuLaunchKernel(CUfunction handle, unsigned int
     for (std::size_t t = 0; t < info.textures.size(); ++t) {
         std::uint32_t entry[4] = {0, 0, 0, 0};
         const auto found = f->module->texrefs.find(info.textures[t]);
-        if (found != f->module->texrefs.end()) {
+        if (found != f->module->texrefs.end() && found->second->array) {
+            // lower_texture_3d's entry.
+            const TexRef &ref = *found->second;
+            const Array &a = *ref.array;
+            entry[0] = a.address;
+            entry[1] = static_cast<std::uint32_t>(a.width | std::max<std::size_t>(1, a.height) << 16);
+            entry[2] = static_cast<std::uint32_t>(std::max<std::size_t>(1, a.depth));
+            entry[3] = (ref.linear ? 1u : 0u) | (ref.normalized ? 2u : 0u) | (ref.border ? 4u : 0u) | a.channels << 8;
+        } else if (found != f->module->texrefs.end()) {
             const TexRef &ref = *found->second;
             entry[0] = ref.address;
             entry[1] = ref.bytes / (4u * static_cast<std::uint32_t>(ref.components));
@@ -1772,10 +2153,24 @@ CUresult PXVK_CUDAAPI dark_get_module(CUmodule *module, const PxvkFatbinWrapper 
 CUresult PXVK_CUDAAPI dark_cudart_context(CUcontext *context, CUdevice device)
 {
     if (!context || device != 0) return CUDA_ERROR_INVALID_VALUE;
-    // CUDART only checks for success here and then creates its context
-    // through the context-bypass table.
-    *context = reinterpret_cast<CUcontext>(static_cast<std::uintptr_t>(0xdeadbeefu));
+    // The device's primary context. 32-bit CUDART 6.5 only checks for success
+    // and creates its own through the context-bypass table; 64-bit CUDART 5.5
+    // makes this one current and uses it.
+    LOCK;
+    REQUIRE;
+    if (!context_of(s, s.primary)) {
+        const CUcontext before = current_context();
+        const CUresult r = create_context(s, &s.primary, 0, device);
+        set_current_context(before);
+        if (r != CUDA_SUCCESS) return r;
+    }
+    *context = s.primary;
     return CUDA_SUCCESS;
+}
+
+CUresult PXVK_CUDAAPI dark_primary_context_flags(CUdevice device, unsigned int)
+{
+    return device == 0 ? CUDA_SUCCESS : CUDA_ERROR_INVALID_DEVICE;
 }
 
 unsigned char g_unknown_buffer1[1024];

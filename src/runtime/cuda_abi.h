@@ -14,7 +14,7 @@
 
 typedef int32_t CUresult;
 typedef int32_t CUdevice;
-typedef uint32_t CUdeviceptr;
+typedef uintptr_t CUdeviceptr; // pointer-sized, as in cuda.h
 typedef struct CUctx_st *CUcontext;
 typedef struct CUmod_st *CUmodule;
 typedef struct CUfunc_st *CUfunction;
@@ -126,5 +126,43 @@ typedef struct PxvkFatbinWrapper {
     const PxvkFatbinHeader *data;
     const void *filename_or_fatbins;
 } PxvkFatbinWrapper;
+
+typedef struct CUarray_st *CUarray;
+
+// CUDA_ARRAY3D_DESCRIPTOR_v2.
+typedef struct {
+    size_t width, height, depth;
+    int format;
+    unsigned int channels, flags;
+} PxvkArrayDescriptor;
+
+// One side of CUDA_MEMCPY3D_v2.
+typedef struct {
+    size_t x_bytes, y, z, lod;
+    int memory_type; // 1 host, 2 device, 3 array
+    const void *host;
+    CUdeviceptr device;
+    CUarray array;
+    void *reserved;
+    size_t pitch, height;
+} PxvkMemcpy3DSide;
+typedef struct {
+    PxvkMemcpy3DSide src, dst;
+    size_t width_bytes, height, depth;
+} PxvkMemcpy3D;
+
+// CUDA_RESOURCE_DESC, for a linear-memory resource.
+typedef struct {
+    int type; // 2 linear
+#ifdef _WIN64
+    int padding;
+#endif
+    struct {
+        CUdeviceptr device;
+        int format;
+        unsigned int channels;
+        size_t bytes;
+    } linear;
+} PxvkResourceDesc;
 
 #endif

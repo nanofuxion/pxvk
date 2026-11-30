@@ -104,7 +104,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     wchar_t **arguments = CommandLineToArgvW(GetCommandLineW(), &argument_count);
     if (arguments == nullptr || argument_count < 2)
         return fail(L"Usage: pxvk-launch.exe [--inject-dll <path>] [--] "
-                    L"<32-bit application> [arguments]");
+                    L"<application> [arguments]");
 
     int application_argument = 1;
     std::wstring injected_path;

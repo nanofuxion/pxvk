@@ -61,7 +61,7 @@ add_executable(pxvk-replay tools/replay/main.cpp)
 target_link_libraries(pxvk-replay PRIVATE pxvk-ptx pxvk-vk)
 # Replays hold several copies of the captured memory image (FluidMark's is
 # about 260 MiB): allow the 32-bit process 4 GiB of address space.
-if(NOT MSVC)
+if(NOT MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 4)
     target_link_options(pxvk-replay PRIVATE -Wl,--large-address-aware)
 endif()
 if(NOT MSVC)
@@ -86,8 +86,16 @@ if(NOT MSVC)
     target_link_options(pxvk-nativeinfo PRIVATE -static)
 endif()
 
-# The nvcuda.dll replacement (32-bit only).
-if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND WIN32)
+# Texture results from any CUDA driver (tools/texcheck); 64-bit PTX only.
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    add_executable(pxvk-texcheck tools/texcheck/main.cpp)
+    if(NOT MSVC)
+        target_link_options(pxvk-texcheck PRIVATE -static)
+    endif()
+endif()
+
+# The nvcuda.dll replacement.
+if(WIN32)
     add_library(nvcuda SHARED src/runtime/runtime.cpp src/runtime/loader.cpp src/runtime/stubs.cpp)
     set_target_properties(nvcuda PROPERTIES PREFIX "" OUTPUT_NAME "nvcuda")
     target_link_libraries(nvcuda PRIVATE pxvk-ptx pxvk-vk)
@@ -115,6 +123,15 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND WIN32)
     target_link_libraries(pxvk-launch PRIVATE shell32)
     if(NOT MSVC)
         target_link_options(pxvk-launch PRIVATE -municode -static)
+    endif()
+endif()
+
+# Shader fix-ups for the FleX demo on non-NVIDIA OpenGL (tools/glcompat).
+if(WIN32)
+    add_library(pxvk-glcompat SHARED tools/glcompat/glcompat.cpp)
+    set_target_properties(pxvk-glcompat PROPERTIES PREFIX "")
+    if(NOT MSVC)
+        target_link_options(pxvk-glcompat PRIVATE -static)
     endif()
 endif()
 

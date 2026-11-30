@@ -52,6 +52,19 @@ variants differed with 64-wide subgroups (blocks of 96 and 256). The
 Radeon's native float atomic flushes a subnormal already in memory, as
 NVIDIA does (Intel keeps it).
 
+The 64-bit build of `pxvk-opcheck` tests the same variants as 64-bit PTX
+against the 64-bit driver. `pxvk-texcheck` (64-bit only) compares texture
+results between two drivers:
+
+```powershell
+build\x64\pxvk-texcheck.exe C:\Windows\System32\nvcuda.dll native.bin
+build\x64\pxvk-texcheck.exe build\x64\nvcuda.dll pxvk.bin native.bin
+```
+
+On a GTX 1650 (driver 581.29, November 2026) both builds of opcheck gave 232
+exact variants of 236, the four others (`add`, `mul`, `abs` without `.ftz`,
+and `div.rn`) being known limitations that master shows identically.
+
 ## 2. Real launches: capture and replay
 
 `tools/nvcuda-trace` is a native proxy driver with its own CMake project. It

@@ -776,7 +776,7 @@ private:
         if (accept(",")) {
             // texture fetch: [texref, {coordinates}]
             Operand ref;
-            ref.kind = Operand::Kind::symbol;
+            ref.kind = name[0] == '%' ? Operand::Kind::reg : Operand::Kind::symbol; // texture object
             ref.name = name;
             o.elems.push_back(ref);
             o.elems.push_back(operand());

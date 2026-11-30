@@ -38,8 +38,11 @@ passes `spirv-val`; it does not mean the results were compared with native.
 | APEX Particles x86 | 20 modules | 68 of 69 kernels compile; never run | `madc.hi.u32` (IOFX mesh output) |
 | APEX Turbulence x86 | 9 modules | 43 of 45 kernels compile; never run | two double-to-float grid copies load `.f64` |
 | `Engine\4F8D3BB436C7`: PhysX 2.8.4.9 core, APEX 1.3.0.4 Particles and TurbulenceFS (CHECKED builds), `PhysX3GpuCHECKED_x86` | 17 + 14 + 9 + 1 modules | **runs in Batman: Arkham Origins**; 190 of 193 kernels compile | `madc.hi.u32` (IOFX mesh output) and two double-to-float grid copies, none launched natively |
-| GRB x86 (`GRB_1_x86`, GPU rigid bodies) | 22 modules | 155 of 222 kernels compile; never run | texture objects (65 kernels), `bfind`, `.f64` |
-| 64-bit: `PhysXCore64` 2.8.3, `PhysX3Gpu_x64` 3.3.1.4 | 64-bit pointers | later (charter stage 4) | a 64-bit pxvk |
+| GRB x86 (`GRB_1_x86`, GPU rigid bodies) | 22 modules | 221 of 222 kernels compile; never run | `bfind` |
+| `PhysXCore64` 2.8.3 | 17 modules, 64-bit | all 76 kernels compile; never run | – |
+| `PhysX3Gpu_x64` 3.3.1.4 | 5 modules | 50 of 51 kernels compile; never run | `atom.global.inc.u32` |
+| APEX Particles x64 | 20 modules | 70 of 72 kernels compile; never run | `madc.hi.u32` |
+| APEX Turbulence x64 | 13 modules | 46 of 105 kernels compile; never run | 3D and 2D integer texture fetches, 3D texture objects, surfaces, `.f64` |
 
 The whole 2.7/2.8 family compiles: all 17 GPU runtimes, 1,824 kernels,
 every one passing `spirv-val` (October 2026). The last gaps were float
@@ -347,7 +350,18 @@ Duty: Ghosts, Lords of the Fallen (2014); Fallout 4's weapon debris and
 Killing Floor 2's gore use FleX, a separate CUDA library. Their runtimes are
 mostly PhysX 3.x, whose PTX uses 64-bit pointers, which pxvk's design (a
 device pointer is a 32-bit offset into one buffer) does not handle yet. It
-is the charter's last stage, for later.
+is the charter's stage 4, for later.
+
+An experimental 64-bit build now handles 64-bit PTX and has a 64-bit
+`pxvk-nvapi.dll` (`architecture.md`), but no 64-bit PhysX application has
+been run, so these games are untested.
+
+It does run the FleX 0.25 x64 demo (a CUDA program, not PhysX), under Wine on
+a Radeon Vega iGPU (Mesa RADV 25.0, November 2026): its scenes simulate and
+look plausible, not compared with NVIDIA. The demo's own OpenGL shaders need
+NVIDIA's driver; on Mesa, start it with
+`pxvk-launch --inject-dll pxvk-glcompat.dll` and both DLLs beside it
+(`tools/glcompat`).
 
 ## Games with their own CUDA effects
 

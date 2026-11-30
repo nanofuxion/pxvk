@@ -356,7 +356,44 @@ CUDA (0.7 s vs 1.7 s at startup, 107–215 ms vs 146–260 ms per switch).
   the real entry points they are `__stdcall` and declare parameters of the
   real sizes, so they pop exactly the caller's arguments.
 
+## 64-bit (experimental)
+
+The same sources build a 64-bit `nvcuda.dll` and `pxvk-nvapi.dll`, for
+64-bit GPU PhysX (stage 4). No 64-bit PhysX application has been run. What
+has: the FleX 0.25 x64 demo (CUDART 5.5), a CUDA program; a probe driving
+PhysX's `cudart64_65.dll` (device, allocation and copies); a probe DLL named
+`PhysXDevice64.dll` whose `nvapi64.dll` load reached `pxvk-nvapi.dll`; and
+compiling PhysX's own 64-bit kernels (`compatibility.md`).
+
+- The memory model is unchanged. A device pointer is still a 32-bit offset
+  into the heap; 64-bit PTX holds it in a 64-bit register and it is truncated
+  at each access, so the device needs `shaderInt64`. `CUdeviceptr` is
+  pointer-sized in the driver API.
+- CUDART 5.5 makes the primary context from the first export table current
+  and sets its flags through slot 4 of that table. Its fatbins hold
+  zlib-compressed PTX.
+- Texture objects over linear memory carry address, count and component count
+  in the 64-bit handle. 3D texture references read a linear copy of a float32
+  array and filter in the shader (one address mode for all axes; wrap and
+  mirror clamp).
+- OpenGL interop copies through the host on every map and unmap.
+- `cuFuncGetAttribute` reports the module's `.target` as the PTX version: CUB
+  chooses its launch sizes by it, and any other value corrupts FleX's sort.
+- For hardware selection the loader redirects the `nvapi64.dll` loads of
+  `PhysXCore64.dll` and `PhysXDevice64.dll` to the 64-bit `pxvk-nvapi.dll`.
+- Subgroup shuffles and votes need 32-lane subgroups, so lavapipe (8 lanes)
+  cannot run FleX.
+- Against the native 64-bit driver (`testing.md`), instructions match as the
+  32-bit ones do. Texture objects over buffers and unnormalized point
+  sampling of 3D arrays match; linear filtering differs by up to about one
+  weight step, and point sampling with normalized coordinates picks the
+  neighbouring texel for some coordinates on texel edges.
+
 ## Vulkan requirements
+
+On Windows, if an instance sees no device at all, pxvk creates it again with
+the AMD switchable-graphics and NVIDIA Optimus layers off: on an AMD + NVIDIA
+laptop they hid both GPUs from its tools.
 
 Required: Vulkan 1.1 with a compute queue, `robustBufferAccess` and
 768-invocation workgroups. The CUDA heap (PhysX cloth alone allocates a

@@ -582,6 +582,34 @@ void add_own_folder_to_layer_path()
     SetEnvironmentVariableW(L"VK_ADD_LAYER_PATH", value.c_str());
 }
 
+// On hybrid AMD + NVIDIA laptops the vendors' switchable-graphics layers can
+// hide every GPU from a program their drivers do not know. If an instance sees
+// none, create it again with those layers off, and leave the environment (which
+// the application's own Vulkan instances read) as it was.
+VkResult create_instance(const VkInstanceCreateInfo &info, VkInstance *instance)
+{
+    const auto devices = [](VkInstance created) {
+        volkLoadInstanceOnly(created);
+        std::uint32_t count = 0;
+        vkEnumeratePhysicalDevices(created, &count, nullptr);
+        return count;
+    };
+    VkResult r = vkCreateInstance(&info, nullptr, instance);
+#ifdef _WIN32
+    if (r != VK_SUCCESS || devices(*instance) != 0) return r;
+    vkDestroyInstance(*instance, nullptr);
+    const wchar_t *const switches[] = {L"DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1", L"DISABLE_LAYER_NV_OPTIMUS_1"};
+    bool added[2] = {};
+    for (int i = 0; i < 2; ++i)
+        if (GetEnvironmentVariableW(switches[i], nullptr, 0) == 0)
+            added[i] = SetEnvironmentVariableW(switches[i], L"1") != 0;
+    r = vkCreateInstance(&info, nullptr, instance);
+    for (int i = 0; i < 2; ++i)
+        if (added[i]) SetEnvironmentVariableW(switches[i], nullptr);
+#endif
+    return r;
+}
+
 } // namespace
 
 std::vector<std::string> Device::enumerate(std::string &error)
@@ -596,7 +624,7 @@ std::vector<std::string> Device::enumerate(std::string &error)
     VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     info.pApplicationInfo = &app;
     VkInstance instance = VK_NULL_HANDLE;
-    if (vkCreateInstance(&info, nullptr, &instance) != VK_SUCCESS) {
+    if (create_instance(info, &instance) != VK_SUCCESS) {
         error = "vkCreateInstance failed";
         return out;
     }
@@ -702,7 +730,7 @@ bool Device::initialize(int index, std::string &error)
         instance_info.enabledExtensionCount = static_cast<std::uint32_t>(instance_extensions.size());
         instance_info.ppEnabledExtensionNames = instance_extensions.data();
     }
-    VkResult r = vkCreateInstance(&instance_info, nullptr, &d.instance);
+    VkResult r = create_instance(instance_info, &d.instance);
     if (r != VK_SUCCESS) {
         error = vk_error("vkCreateInstance", r);
         return false;

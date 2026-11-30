@@ -18,6 +18,11 @@ cmake -S . -B build/x86 -G Ninja -DCMAKE_C_COMPILER=i686-w64-mingw32-gcc `
 cmake --build build/x86
 ```
 
+For the experimental 64-bit runtime (`architecture.md`), configure a second
+build directory with an `x86_64-w64-mingw32` toolchain and
+`-DCMAKE_SYSTEM_PROCESSOR=AMD64`; start 64-bit programs with its
+`pxvk-launch.exe`.
+
 On Linux, add `-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=x86`
 (as CI does); [`linux.md`](linux.md) covers that and running under Wine.
 

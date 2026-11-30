@@ -1,7 +1,7 @@
 // Loads a DLL into a suspended process (pxvk-launch, and pxvk's own child
 // processes; see loader.cpp): writes its path into the process and runs
 // LoadLibraryW there on a remote thread. kernel32.dll is mapped at the same
-// address in every 32-bit process, so this process's LoadLibraryW address is
+// address in every process of the same bitness, so this process's LoadLibraryW address is
 // valid in the target.
 #pragma once
 

@@ -77,6 +77,8 @@ them). Stages are taken on one at a time, in this order:
    Exodus's Advanced PhysX uses the GPU is unknown (a review and forum
    posts say CPU only, unconfirmed); its install (a PhysX GPU DLL) or a
    native trace would tell.
+   An experimental 64-bit build, tried at the owner's request with the FleX
+   0.25 demo and without native traces, is described in `architecture.md`.
 5. **Later: NVIDIA FleX.** GPU PhysX in games largely ended around
    2015–2016 with Arkham Knight; the newer NVIDIA simulation in games is
    FleX, a separate particle-based library: Fallout 4's weapon debris

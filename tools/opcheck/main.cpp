@@ -36,7 +36,7 @@ using CUdevice = int;
 using CUcontext = void *;
 using CUmodule = void *;
 using CUfunction = void *;
-using CUdeviceptr = std::uint32_t;
+using CUdeviceptr = std::uintptr_t; // pointer-sized, as in cuda.h
 
 struct Cuda {
     HMODULE dll = nullptr;
@@ -497,6 +497,11 @@ const Variant kVariants[] = {
     {"{ .reg .f32 tmp; .reg .u32 utemp; .reg .pred p0; mov.b32 utemp, {a}; shfl.up.b32 utemp | p0, utemp, 0x1, {b}; @p0 mov.b32 tmp, utemp; @p0 add.ftz.f32 {a}, {a}, tmp; } { .reg .u32 tmp; mov.b32 tmp, {a}; mov.b32 {d}, tmp; }", 'f', "fi", shfl_add_previous},
     // Labels in a block are private to it too (PhysX 3.3's simulateCloths
     // repeats an inline-assembly block, labels and all).
+    // Used by FleX's 64-bit kernels.
+    {"{ .reg .pred q, r; setp.eq.u32 q, {a}, 0; vote.any.pred r, q; selp.u32 {d}, 1, 0, r; }", 'i', "i"},
+    {"{ .reg .pred q, r; setp.ne.u32 q, {a}, 0; vote.all.pred r, q; selp.u32 {d}, 1, 0, r; }", 'i', "i"},
+    {"{ .reg .u32 n; mov.u32 n, %laneid; add.u32 {d}, n, {a}; }", 'i', "i"},
+    {"{ .reg .f64 w0; .reg .f64 w1; .reg .f64 w2; cvt.ftz.f64.f32 w0, {a}; mov.f64 w1, 0d0000000000000000; max.f64 w2, w0, w1; cvt.rn.ftz.f32.f64 {d}, w2; }", 'f', "f"},
     {"{ .reg .u32 n; .reg .pred q; mov.u32 n, 0; Lp: add.u32 n, n, 1; setp.lt.u32 q, n, 3; @q bra Lp; add.u32 {a}, {a}, n; } { .reg .u32 n; .reg .pred q; mov.u32 n, 0; Lp: add.u32 n, n, 1; setp.lt.u32 q, n, 5; @q bra Lp; add.u32 {a}, {a}, n; } mov.u32 {d}, {a};", 'i', "i", scoped_label_loops},
     {"{ .reg .pred q; setp.eq.u32 q, {b}, 0; @q bra Skip; add.u32 {a}, {a}, 1; } Skip: mov.u32 {d}, {a};", 'i', "ii", branch_out_of_block},
     {"and.pred {d}, {a}, {b};", 'p', "pp"},
@@ -547,18 +552,24 @@ std::string reg_for(char cls, int index)
     }
 }
 
+// The 64-bit build checks 64-bit PTX against the 64-bit driver.
+constexpr bool kWide = sizeof(void *) == 8;
+
 std::string make_ptx(const Variant &v)
 {
     std::string body =
-        ".version 4.1\n.target sm_52\n.address_size 32\n"
-        ".visible .entry k(.param .u32 pin, .param .u32 pout)\n{\n"
+        ".version 4.1\n.target sm_52\n.address_size " + std::string(kWide ? "64" : "32") + "\n"
+        ".visible .entry k(.param " + (kWide ? ".u64 pin, .param .u64 pout" : ".u32 pin, .param .u32 pout") + ")\n{\n"
         ".reg .u32 %r<16>;\n.reg .f32 %f<8>;\n.reg .u32 %i<8>;\n.reg .u16 %h<8>;\n"
-        ".reg .u64 %l<8>;\n.reg .pred %p<8>;\n"
+        ".reg .u64 %l<8>;\n.reg .u64 %a<4>;\n.reg .pred %p<8>;\n"
         "mov.u32 %r1, %ctaid.x;\nmov.u32 %r2, %ntid.x;\nmov.u32 %r3, %tid.x;\n"
-        "mad.lo.s32 %r4, %r1, %r2, %r3;\nshl.b32 %r4, %r4, 4;\n"
-        "ld.param.u32 %r5, [pin];\nld.param.u32 %r6, [pout];\n"
-        "add.s32 %r7, %r5, %r4;\nadd.s32 %r8, %r6, %r4;\n"
-        "ld.global.v4.u32 {%r10, %r11, %r12, %r13}, [%r7];\n";
+        "mad.lo.s32 %r4, %r1, %r2, %r3;\nshl.b32 %r4, %r4, 4;\n";
+    // Record addresses: %a0 and %a1 (64-bit) or %r7 and %r8.
+    body += kWide ? "ld.param.u64 %a0, [pin];\nld.param.u64 %a1, [pout];\ncvt.s64.s32 %a2, %r4;\n"
+                    "add.s64 %a0, %a0, %a2;\nadd.s64 %a1, %a1, %a2;\n"
+                  : "ld.param.u32 %r5, [pin];\nld.param.u32 %r6, [pout];\n"
+                    "add.s32 %r7, %r5, %r4;\nadd.s32 %r8, %r6, %r4;\n";
+    body += std::string("ld.global.v4.u32 {%r10, %r11, %r12, %r13}, [") + (kWide ? "%a0" : "%r7") + "];\n";
     // Operand i takes input word i (64-bit operands take words 2i, 2i+1 mod 4).
     for (int i = 0; v.srcs[i]; ++i) {
         const std::string word = "%r1" + std::to_string(i);
@@ -577,6 +588,11 @@ std::string make_ptx(const Variant &v)
     auto replace = [&](const std::string &key, const std::string &value) {
         for (std::size_t at; (at = text.find(key)) != std::string::npos;) text.replace(at, key.size(), value);
     };
+    // Variants address the records themselves through %r7 and %r8.
+    if (kWide) {
+        replace("[%r7", "[%a0");
+        replace("[%r8", "[%a1");
+    }
     replace("{d}", reg_for(v.dst, 0));
     for (int i = 0; v.srcs[i]; ++i) replace(std::string("{") + char('a' + i) + "}", reg_for(v.srcs[i], i + 1));
     body += text + "\n";
@@ -587,7 +603,7 @@ std::string make_ptx(const Variant &v)
     case 'p': body += "selp.u32 %r14, 1, 0, %p0;\nmov.u32 %r15, 0;\n"; break;
     default: body += "mov.u32 %r14, %i0;\nmov.u32 %r15, 0;\n"; break;
     }
-    body += "st.global.v4.u32 [%r8], {%r14, %r15, %r10, %r11};\nret;\n}\n";
+    body += std::string("st.global.v4.u32 [") + (kWide ? "%a1" : "%r8") + "], {%r14, %r15, %r10, %r11};\nret;\n}\n";
     return body;
 }
 
@@ -714,9 +730,9 @@ int main(int argc, char **argv)
             const auto kernel = pxvk::ptx::compile_kernel(parsed, "k", options);
             auto *shader = device.create_shader(kernel.spirv, kernel.info.launch_block_bytes,
                                                 kernel.info.warp_synchronous, false, error);
-            const std::uint32_t launch_params[2] = {base, static_cast<std::uint32_t>(base + bytes)};
+            const CUdeviceptr launch_params[2] = {base, static_cast<CUdeviceptr>(base + bytes)};
             std::vector<std::uint8_t> launch(kernel.info.launch_block_bytes, 0);
-            std::memcpy(launch.data(), launch_params, 8);
+            std::memcpy(launch.data(), launch_params, sizeof(launch_params));
             pxvk::vk::DispatchShape shape;
             shape.grid[0] = static_cast<std::uint32_t>(count / block);
             shape.block[0] = block;
