@@ -61,9 +61,9 @@ build\x64\pxvk-texcheck.exe C:\Windows\System32\nvcuda.dll native.bin
 build\x64\pxvk-texcheck.exe build\x64\nvcuda.dll pxvk.bin native.bin
 ```
 
-On a GTX 1650 (driver 581.29, November 2026) both builds of opcheck gave 232
-exact variants of 236, the four others (`add`, `mul`, `abs` without `.ftz`,
-and `div.rn`) being known limitations that master shows identically.
+On a GTX 1650 (driver 581.29, November 2026) all 273 variants are exact in
+both builds, including arithmetic without `.ftz` and the correctly rounded
+`.rn` operations.
 
 ## 2. Real launches: capture and replay
 
