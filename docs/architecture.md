@@ -380,7 +380,12 @@ compiling PhysX's own 64-bit kernels (`compatibility.md`).
 - Texture objects over linear memory carry address, count and component count
   in the 64-bit handle. 3D texture references read a linear copy of a float32
   array and filter in the shader (one address mode for all axes; wrap and
-  mirror clamp).
+  mirror clamp), computed as the GTX 1650 does: a normalized coordinate is
+  truncated to 21 fraction bits; linear filtering rounds the coordinate to
+  1/256 texel (clamp addressing clamps it), gives the eight texels weights in
+  1/256ths split over z, x, then y, and rounds the sum once, ties away from
+  zero. It needs `shaderFloat64`. Texels many orders of magnitude apart in
+  one fetch can differ in the last bit.
 - OpenGL interop copies through the host on every map and unmap.
 - `cuFuncGetAttribute` reports the module's `.target` as the PTX version: CUB
   chooses its launch sizes by it, and any other value corrupts FleX's sort.
@@ -388,11 +393,8 @@ compiling PhysX's own 64-bit kernels (`compatibility.md`).
   `PhysXCore64.dll` and `PhysXDevice64.dll` to the 64-bit `pxvk-nvapi.dll`.
 - Subgroup shuffles and votes need 32-lane subgroups, so lavapipe (8 lanes)
   cannot run FleX.
-- Against the native 64-bit driver (`testing.md`), instructions match as the
-  32-bit ones do. Texture objects over buffers and unnormalized point
-  sampling of 3D arrays match; linear filtering differs by up to about one
-  weight step, and point sampling with normalized coordinates picks the
-  neighbouring texel for some coordinates on texel edges.
+- Against the native 64-bit driver (`testing.md`), every opcheck variant and
+  every `pxvk-texcheck` result matches on a GTX 1650.
 
 ## Vulkan requirements
 

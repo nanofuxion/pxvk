@@ -1703,13 +1703,18 @@ private:
         }
     }
 
-    // CUDA's filtering on a linear copy of the array in the heap. The table
-    // entry is {address, width | height << 16, depth, flags}: bit 0 linear,
-    // bit 1 normalized coordinates, bit 2 border (else clamp) addressing,
-    // bits 8.. components.
+    // CUDA's filtering on a linear copy of the array in the heap, as a GTX
+    // 1650 computes it (pxvk-texcheck): a normalized coordinate is truncated
+    // to 21 fraction bits before scaling; linear filtering rounds the
+    // coordinate to 1/256 texel and gives each of the eight texels a weight in
+    // 1/256ths, split over z, then x, then y; the weighted sum is rounded
+    // once. The table entry is {address, width | height << 16, depth, flags}:
+    // bit 0 linear, bit 1 normalized coordinates, bit 2 border (else clamp)
+    // addressing, bits 8.. components.
     void lower_texture_3d(const Instruction &in, std::uint32_t entry)
     {
-        const std::uint32_t u32 = b_.t_u32(), f32 = b_.t_f32(), boolean = b_.t_bool();
+        if (!options_.float64) throw Error("3D textures need shaderFloat64", in.line);
+        const std::uint32_t u32 = b_.t_u32(), boolean = b_.t_bool(), f64 = t_f64();
         auto op = [&](SpvOp code, std::uint32_t type, std::initializer_list<std::uint32_t> args) {
             return b_.value(code, type, args);
         };
@@ -1722,21 +1727,37 @@ private:
         };
         const std::uint32_t linear = flag(1), normalized = flag(2), border = flag(4);
         const std::uint32_t comps = op(SpvOpShiftRightLogical, u32, {flags, b_.u32(8)});
-        std::uint32_t index[3][2], inside[3][2], weight[3];
+        auto number = [&](double value) {
+            std::uint64_t bits;
+            std::memcpy(&bits, &value, 8);
+            return op(SpvOpBitcast, f64, {b_.constant64(bits)});
+        };
+        auto floor = [&](std::uint32_t v) { return b_.ext(f64, GLSLstd450Floor, {v}); };
+        std::uint32_t index[3][2], inside[3][2], fraction[3];
         for (int axis = 0; axis < 3; ++axis) {
-            std::uint32_t x = operand(in.operands[1].elems[1].elems[axis], Type{'f', 32}, in.line);
-            const std::uint32_t n = op(SpvOpConvertUToF, f32, {size[axis]});
-            x = op(SpvOpSelect, f32, {normalized, op(SpvOpFMul, f32, {x, n}), x});
-            x = op(SpvOpSelect, f32, {linear, op(SpvOpFSub, f32, {x, b_.f32_bits(0x3f000000u)}), x});
+            std::uint32_t x = widen(operand(in.operands[1].elems[1].elems[axis], Type{'f', 32}, in.line));
+            const std::uint32_t scaled = wide_op(SpvOpFMul,
+                wide_op(SpvOpFMul, floor(wide_op(SpvOpFMul, x, number(2097152.0))), number(1.0 / 2097152.0)),
+                op(SpvOpConvertUToF, f64, {size[axis]}));
+            x = op(SpvOpSelect, f64, {normalized, scaled, x});
             // NaN and out-of-range coordinates stay within what int can hold.
-            x = b_.ext(f32, GLSLstd450FClamp, {x, b_.f32_bits(0xc9800000u), b_.f32_bits(0x49800000u)});
-            const std::uint32_t low = b_.ext(f32, GLSLstd450Floor, {x});
-            // The weight has 8 fractional bits, as in CUDA.
-            const std::uint32_t fraction = op(SpvOpFSub, f32, {x, low});
-            weight[axis] = op(SpvOpFMul, f32,
-                {b_.ext(f32, GLSLstd450RoundEven, {op(SpvOpFMul, f32, {fraction, b_.f32_bits(0x43800000u)})}),
-                 b_.f32_bits(0x3b800000u)});
-            std::uint32_t i = op(SpvOpConvertFToS, u32, {low});
+            x = b_.ext(f64, GLSLstd450NMax, {x, number(-1048576.0)});
+            x = b_.ext(f64, GLSLstd450NMin, {x, number(1048576.0)});
+            // The texel index and, for linear filtering, the weight in 1/256.
+            const std::uint32_t steps = op(SpvOpConvertFToS, u32,
+                {floor(wide_op(SpvOpFAdd, wide_op(SpvOpFMul, x, number(256.0)), number(0.5)))});
+            // Clamp addressing clamps the coordinate itself, so an axis outside
+            // the array has no weight to split.
+            std::uint32_t shifted = op(SpvOpISub, u32, {steps, b_.u32(128)});
+            const std::uint32_t end = op(SpvOpShiftLeftLogical, u32,
+                {op(SpvOpISub, u32, {size[axis], b_.u32(1)}), b_.u32(8)});
+            shifted = op(SpvOpSelect, u32,
+                {border, shifted, b_.ext(u32, GLSLstd450SClamp, {shifted, b_.u32(0), end})});
+            std::uint32_t i = op(SpvOpSelect, u32,
+                {linear, op(SpvOpShiftRightArithmetic, u32, {shifted, b_.u32(8)}),
+                 op(SpvOpConvertFToS, u32, {floor(x)})});
+            fraction[axis] = op(SpvOpSelect, u32,
+                {linear, op(SpvOpBitwiseAnd, u32, {shifted, b_.u32(255)}), b_.u32(0)});
             for (int k = 0; k < 2; ++k) {
                 inside[axis][k] = op(SpvOpULessThan, boolean, {i, size[axis]});
                 index[axis][k] = b_.ext(u32, GLSLstd450SClamp,
@@ -1744,10 +1765,26 @@ private:
                 i = op(SpvOpIAdd, u32, {i, b_.u32(1)});
             }
         }
+        // The eight weights; they sum to 256 (point sampling: all on corner 0).
+        std::uint32_t weight[8];
+        auto part_of = [&](std::uint32_t part, std::uint32_t amount, std::uint32_t round) {
+            return op(SpvOpShiftRightLogical, u32,
+                {op(SpvOpIAdd, u32, {op(SpvOpIMul, u32, {part, amount}), b_.u32(round)}), b_.u32(8)});
+        };
+        const std::uint32_t slices[2] = {op(SpvOpISub, u32, {b_.u32(256), fraction[2]}), fraction[2]};
+        for (int k = 0; k < 2; ++k) {
+            const std::uint32_t right = part_of(slices[k], fraction[0], 128);
+            const std::uint32_t columns[2] = {op(SpvOpISub, u32, {slices[k], right}), right};
+            for (int i = 0; i < 2; ++i) {
+                const std::uint32_t up = part_of(columns[i], fraction[1], i ? 128 : 127);
+                weight[i + 4 * k] = op(SpvOpISub, u32, {columns[i], up});
+                weight[i + 2 + 4 * k] = up;
+            }
+        }
         const Operand &dst = in.operands[0];
         for (int c = 0; c < 4 && c < static_cast<int>(dst.elems.size()); ++c) {
             const std::uint32_t present = op(SpvOpULessThan, boolean, {b_.u32(c), comps});
-            std::uint32_t texel[8];
+            std::uint32_t sum = number(0.0), nearest = 0; // point sampling returns corner 0's bits
             for (int corner = 0; corner < 8; ++corner) {
                 const int i = corner & 1, j = (corner >> 1) & 1, k = corner >> 2;
                 std::uint32_t at = op(SpvOpIAdd, u32, {op(SpvOpIMul, u32, {index[2][k], size[1]}), index[1][j]});
@@ -1758,17 +1795,19 @@ private:
                 const std::uint32_t word = load_pointer(u32, heap_pointer(1, Address{at, 0}), false);
                 const std::uint32_t all = op(SpvOpLogicalAnd, boolean, {inside[0][i],
                     op(SpvOpLogicalAnd, boolean, {inside[1][j], inside[2][k]})});
-                const std::uint32_t use = op(SpvOpLogicalAnd, boolean, {present,
+                // Absent texels and zero weights add nothing, whatever is there.
+                std::uint32_t use = op(SpvOpLogicalAnd, boolean, {present,
                     op(SpvOpLogicalOr, boolean, {all, op(SpvOpLogicalNot, boolean, {border})})});
-                texel[corner] = op(SpvOpSelect, f32, {use, op(SpvOpBitcast, f32, {word}), b_.f32_bits(0)});
+                if (corner == 0) nearest = op(SpvOpSelect, u32, {use, word, b_.u32(0)});
+                use = op(SpvOpLogicalAnd, boolean, {use, op(SpvOpINotEqual, boolean, {weight[corner], b_.u32(0)})});
+                const std::uint32_t term = wide_op(SpvOpFMul, widen(op(SpvOpBitcast, b_.t_f32(), {word})),
+                                                   op(SpvOpConvertUToF, f64, {weight[corner]}));
+                sum = wide_op(SpvOpFAdd, sum, op(SpvOpSelect, f64, {use, term, number(0.0)}));
             }
-            auto lerp = [&](std::uint32_t a, std::uint32_t b, std::uint32_t t) {
-                return b_.ext(f32, GLSLstd450FMix, {a, b, t});
-            };
-            const std::uint32_t y0 = lerp(lerp(texel[0], texel[1], weight[0]), lerp(texel[2], texel[3], weight[0]), weight[1]);
-            const std::uint32_t y1 = lerp(lerp(texel[4], texel[5], weight[0]), lerp(texel[6], texel[7], weight[0]), weight[1]);
-            const std::uint32_t filtered = lerp(y0, y1, weight[2]);
-            write(dst.elems[c], op(SpvOpSelect, f32, {linear, filtered, texel[0]}), Type{'f', 32}, in.line);
+            // Ties round away from zero.
+            sum = wide_op(SpvOpFMul, sum, number((1.0 + 1.0 / 4503599627370496.0) / 256.0));
+            const std::uint32_t result = op(SpvOpSelect, u32, {linear, as_bits(narrow(sum)), nearest});
+            write(dst.elems[c], as_float(result), Type{'f', 32}, in.line);
         }
     }
 
